@@ -160,6 +160,35 @@
  *    bridge hides the control's row and its status lines in the
  *    Settings About section (see hideUpdateControl below). The
  *    sideload flavor keeps the button.
+ *  - v1.137.0 ITEMS-LOAD INTEGRITY + SESSION RECOVERY (Nov 28, 2026):
+ *    1.136.0 guarded the PRICES loader only, and Anthony's on-device
+ *    acceptance (Nov 27, 2026) failed: Profile -> Home dropped the
+ *    total by exactly the Lego value again. The ITEMS loader had
+ *    the identical hole: getFinance computes the Lego value from
+ *    the items rows themselves, so a count-consistent short items
+ *    refresh (its own count header matching the smaller set — the
+ *    paginator's completeness check cannot see it) wiped the Lego
+ *    item rows out of the durable cache and Lego counted $0. The
+ *    items refresh now obeys the two-agreeing-walks rule: a refresh
+ *    that comes back SMALLER than the durable set is never adopted
+ *    or persisted on a single walk — it is recorded as a shrink
+ *    candidate, and only when a later refresh (a separate walk, in
+ *    a later session) returns the identical smaller set is it
+ *    treated as a real removal and adopted. Until then the durable
+ *    rows keep serving. (A plain union-by-key was rejected for
+ *    items: it would resurrect cards legitimately removed on
+ *    another device. Explicit on-device writes stay authoritative
+ *    — refreshAfterItemWrite re-persists the mutated set directly.)
+ *    (2) SESSION POISONING: 1.136.0's completeness throw landed on
+ *    loaders that cached a REJECTED promise forever — one truncated
+ *    load made Library, Collection and Profile fail for the whole
+ *    session until the app was killed. No loader caches a rejection
+ *    anymore: load() and loadDurable()'s first-load path clear
+ *    their cache entry when the promise rejects, so the next call
+ *    retries fresh and the app recovers on its own when the server
+ *    does. The completeness throw itself stays — a short load must
+ *    never silently pass. The regression harness for both failures
+ *    (parity-nav-regression.mjs) is now a standing suite.
  */
 (function () {
   "use strict";
@@ -687,7 +716,21 @@
   }
 
   var cache = {};
-  function load(name, fn) { if (!cache[name]) cache[name] = fn(); return cache[name]; }
+  // v1.137.0: never cache a REJECTED promise. 1.136.0's completeness
+  // throw made this fatal: a load that rejected once (a transiently
+  // truncated page walk) stayed cached, so every later call re-threw
+  // the same error for the rest of the session — Library, Collection
+  // and Profile all dead until the app was killed. Now a rejection
+  // clears its own cache entry, so the next call retries fresh and
+  // the screens recover on their own when the server does.
+  function load(name, fn) {
+    if (!cache[name]) {
+      var p = fn();
+      p.then(null, function () { if (cache[name] === p) cache[name] = null; });
+      cache[name] = p;
+    }
+    return cache[name];
+  }
   // ---- v1.134.0: durable per-owner cache (stale-while-revalidate) --------
   // The loaders' caches above are in-memory only, so every cold open
   // re-ran the full download chain before anything rendered. The two
@@ -724,6 +767,8 @@
     try {
       localStorage.removeItem(durableKey(owner, "items"));
       localStorage.removeItem(durableKey(owner, "prices"));
+      localStorage.removeItem(durableKey(owner, "items") + ":shrink");
+      localStorage.removeItem(durableKey(owner, "prices") + ":shrink");
     } catch (e) {}
   }
   function durableSweep(keepOwner) {
@@ -736,6 +781,28 @@
       }
       drop.forEach(function (k) { localStorage.removeItem(k); });
     } catch (e) {}
+  }
+  // v1.137.0: shrink candidates for the items guard in loadDurable.
+  // A smaller refresh is believed only when a LATER refresh returns
+  // the identical set; the candidate is the set's signature (row
+  // count + a hash of its sorted item_keys), persisted per owner so
+  // it survives the app being closed between the two walks.
+  function rowsSignature(rows) {
+    var keys = rows.map(function (r) { return r.item_key; }).sort();
+    var h = 5381;
+    var s = keys.join("\n");
+    for (var i = 0; i < s.length; i++) h = ((h * 33) ^ s.charCodeAt(i)) >>> 0;
+    return rows.length + ":" + h.toString(36);
+  }
+  function durableShrinkKey(owner, name) { return durableKey(owner, name) + ":shrink"; }
+  function durableShrinkGet(owner, name) {
+    try { return localStorage.getItem(durableShrinkKey(owner, name)); } catch (e) { return null; }
+  }
+  function durableShrinkSet(owner, name, sig) {
+    try { localStorage.setItem(durableShrinkKey(owner, name), sig); } catch (e) {}
+  }
+  function durableShrinkClear(owner, name) {
+    try { localStorage.removeItem(durableShrinkKey(owner, name)); } catch (e) {}
   }
   // Union of two price-row sets by item_key; rows from `fresh` win.
   // Sorted by item_key, matching the prices loader's own order.
@@ -755,6 +822,16 @@
       cache[name] = Promise.resolve(stale);
       if (!durableRefreshing[name]) {
         durableRefreshing[name] = true;
+        // v1.137.0: a refresh that will be ADOPTED also clears the
+        // loader's cached promise on rejection — same rule as
+        // load() below: a rejected load must never poison the
+        // session. (Today this only matters on the no-durable path;
+        // the stale path's refresh promise is never cached.)
+        var adopt = function (rows) {
+          durableSet(owner, name, rows);
+          cache[name] = Promise.resolve(rows);
+          resultCache = {}; // next handler call recomputes from fresh rows
+        };
         fetchFn().then(function (rows) {
           // v1.136.0 CACHE GUARD (prices only): a background refresh
           // merges OVER the persisted rows instead of replacing
@@ -766,19 +843,66 @@
           // wall, for a load that is short in a way its own count
           // cannot reveal.) Price VALUES still update normally —
           // fresh rows win per item_key.
-          if (name === "prices") rows = unionPriceRows(stale, rows);
-          durableSet(owner, name, rows);
-          cache[name] = Promise.resolve(rows);
-          resultCache = {}; // next handler call recomputes from fresh rows
+          if (name === "prices") { adopt(unionPriceRows(stale, rows)); return; }
+          // v1.137.0 ITEMS GUARD — the two-agreeing-walks rule.
+          // 1.136.0 left the items loader unguarded: a refresh that
+          // came back count-consistently SMALLER (its own count
+          // header matching the smaller set, so the paginator's
+          // completeness check cannot see anything wrong) replaced
+          // the durable items wholesale — and since getFinance
+          // computes the game values from the items rows themselves,
+          // the wiped tail rows (the Lego sets) counted $0 and the
+          // Home total dropped by exactly their value. A smaller
+          // items set is now adopted ONLY when two full walks in
+          // SEPARATE refresh cycles agree on it exactly (same size
+          // AND same item_key set): the first smaller walk is
+          // recorded as a shrink candidate and the durable rows
+          // keep serving; a later refresh that returns the identical
+          // smaller set confirms it and adopts it. Real removals (a
+          // card deleted on another device) persist across opens
+          // and are adopted on the confirming refresh; a one-off
+          // short read never is. Same-size-or-larger refreshes
+          // adopt immediately and clear any candidate. A plain
+          // union-by-key was rejected for items: it would resurrect
+          // cards legitimately removed elsewhere. Explicit on-device
+          // writes are unaffected — refreshAfterItemWrite
+          // re-persists the mutated set directly and stays
+          // authoritative (and clears the candidate: the durable
+          // baseline it writes is the new truth).
+          if (rows.length >= stale.length) {
+            durableShrinkClear(owner, name);
+            adopt(rows);
+            return;
+          }
+          var sig = rowsSignature(rows);
+          if (durableShrinkGet(owner, name) === sig) {
+            durableShrinkClear(owner, name);
+            adopt(rows);
+          } else {
+            durableShrinkSet(owner, name, sig);
+          }
         }, function () { /* keep serving the stale rows this session */ })
           .then(function () { durableRefreshing[name] = false; });
       }
       return cache[name];
     }
+    // v1.137.0: one automatic retry (short delay) before a first-load
+    // failure surfaces, and NEVER cache the rejection — the 1.136.0
+    // session-poisoning fix. A transient truncation becomes a
+    // retryable error; when the server recovers, the next call loads
+    // fresh instead of re-throwing a cached rejection all session.
     var p = fetchFn().then(function (rows) {
       if (owner) durableSet(owner, name, rows);
       return rows;
+    }, function () {
+      return new Promise(function (res) { setTimeout(res, 400); }).then(function () {
+        return fetchFn().then(function (rows) {
+          if (owner) durableSet(owner, name, rows);
+          return rows;
+        });
+      });
     });
+    p.then(null, function () { if (cache[name] === p) cache[name] = null; });
     cache[name] = p;
     return p;
   }
@@ -1102,6 +1226,10 @@
   function refreshAfterItemWrite(rows) {
     var pricesP = cache.prices || null;
     durableSet(OWNER, "items", rows);
+    // v1.137.0: the mutated set just written IS the durable baseline
+    // — any pending shrink candidate was measured against the old
+    // baseline and is meaningless now.
+    durableShrinkClear(OWNER, "items");
     cache = {}; resultCache = {};
     cache.items = Promise.resolve(rows);
     if (pricesP) cache.prices = pricesP;
