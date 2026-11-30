@@ -232,6 +232,69 @@
  *    pills spacing is a client-source edit (sports.tsx) — it cannot
  *    ride a bridge repack and awaits the next bundle rebuild; see
  *    BUILD-1149-REPORT.md. New standing suite: parity-1138.mjs.
+ *
+ * v1.139.0 — EMPTY-LOAD GUARD + IDENTITY HARDENING (Nov 30, 2026):
+ *    1.137.0's acceptance passed at night and failed by morning:
+ *    Anthony opened the app to a $6,618.72 total (exactly the Lego
+ *    value gone) and every Lorcana set's progression at zero, while
+ *    the server held his full 4,123 items / 10,030 copies. The
+ *    diagnosis (diag/1137-morning-zero-diagnosis-2026-11-30.md)
+ *    proved the adoption mechanism was 1.137.0's own items shrink
+ *    guard: an EMPTY items result trivially "agrees with itself,"
+ *    so two count-consistent empty walks satisfied the
+ *    two-agreeing-walks rule and the guard ADOPTED and PERSISTED
+ *    the empty set — legoValue $0, binder progression 0. The
+ *    no-durable first-load path was worse: it adopted an empty
+ *    first load in a single walk, unguarded. Fixes, all in
+ *    loadDurable / the durable layer:
+ *    (1) EMPTY IS NEVER ADOPTABLE as a shrink: a refresh that
+ *    returns 0 items rows while the durable set is non-empty is a
+ *    failed load — the durable rows keep serving, no shrink
+ *    candidate is recorded, nothing is persisted. (A legitimately
+ *    empty collection is a fresh-install state, not a shrink
+ *    target.)
+ *    (2) WHOLE-KIND DISAPPEARANCE IS A LOAD FAILURE, never a
+ *    removal: a smaller refresh that drops a whole kind
+ *    (card/game/comic/sealed) to zero while the durable set has
+ *    that kind is rejected the same way. Real removals are partial
+ *    and per-item; the two-agreeing-walks rule still adopts them.
+ *    (3) THE FIRST LOAD IS GUARDED TOO: a first load that returns
+ *    empty while this owner has prior traces on the device (a
+ *    shrink candidate, a load-event history, or a remembered
+ *    non-empty collection) retries once after a delay and is NEVER
+ *    persisted empty; with no traces (a true fresh install) an
+ *    empty first load behaves exactly as before. Every load
+ *    outcome (adopt / candidate / confirmed shrink / rejected
+ *    empty / rejected kind-loss / error, with row counts) is
+ *    recorded in a per-owner events ring
+ *    (vx_dcache_v1:<owner>:items:events) so a recurrence is
+ *    diagnosable from data, not guesswork.
+ *    (4) IDENTITY HARDENING: fetchProfileByAuth swallows errors to
+ *    null, and on that null ensureIdentity could fall through to
+ *    minting a NEW collector code — whose items walk is
+ *    legitimately, count-consistently empty — and durableSweep
+ *    then deleted the real owner's durable rows. Now: a null
+ *    profile fetch first falls back to the same-breath registry
+ *    list (the auth-linked row, if it is there, IS the profile);
+ *    minting is refused outright when a local identity was EVER
+ *    stored for that auth id (a per-auth seen marker survives
+ *    partial storage loss) — the load fails with a clear error
+ *    instead; owners that have ever resolved on this device with
+ *    a non-empty collection are remembered (vx_dcache_owners_v1)
+ *    and the identity-resolution sweep never deletes their
+ *    durable entries. That protection lapses only under the
+ *    diagnosis's own rule — once a DIFFERENT owner completes a
+ *    successful non-empty items load on this device, their real
+ *    load supersedes the old cache (durableSweepLoaded) — which
+ *    a hiccup, whose walks are empty by construction, can never
+ *    do; sign-out's explicit durableClearOwner is unchanged.
+ *    Key isolation is unchanged: a different owner never READS
+ *    another owner's durable rows.
+ *    New standing suite: parity-1139.mjs (scenarios E1/E2/E3 plus
+ *    the partial-shrink, whole-kind-loss and genuine-removal
+ *    controls). The baseball brand-pill spacing remains a
+ *    client-source edit awaiting the next bundle rebuild — it
+ *    cannot ride a bridge repack (see BUILD-1150-REPORT.md).
  */
 (function () {
   "use strict";
@@ -667,7 +730,22 @@
       var all = readLocalIdentities();
       all[authId] = entry;
       localStorage.setItem(IDENTITY_KEY, JSON.stringify(all));
+      // v1.139.0: a per-auth "seen" marker, stored separately from
+      // the identity map so it survives the map itself being lost
+      // (partial storage eviction). ensureIdentity refuses to mint
+      // a second code for an auth id this device has seen before.
+      localStorage.setItem(IDENTITY_KEY + ":seen:" + authId, "1");
     } catch (e) { /* in-memory only */ }
+  }
+  // v1.139.0: has a local identity EVER been stored for this auth
+  // id on this device? True when the identity map still holds the
+  // entry, or when the seen marker survives even if the map entry
+  // was lost.
+  function identityWasStored(authId) {
+    try {
+      if (localStorage.getItem(IDENTITY_KEY + ":seen:" + authId)) return true;
+      return !!readLocalIdentities()[authId];
+    } catch (e) { return false; }
   }
   // Welcome-completion flags, per Auth id: set when THIS device's
   // bridge registration created the profile, cleared by
@@ -724,6 +802,15 @@
       if (!authId) throw new Error("Vault X could not read the signed-in account — sign in again.");
       return Promise.all([fetchProfileByAuth(authId), allProfiles()]).then(function (res) {
         var row = res[0];
+        // v1.139.0 IDENTITY HARDENING: fetchProfileByAuth swallows
+        // errors to null. If it came back null but the registry
+        // list fetched in the same breath contains this auth id's
+        // linked row, that row IS the profile — falling through
+        // would mint a brand-new collector code (whose collection
+        // is legitimately empty) for a user who already has one.
+        if (!row) {
+          row = (res[1] || []).filter(function (p) { return p.auth_user_id === authId; })[0] || null;
+        }
         ROOT_CODE = computeRootCode(res[1]);
         var local = readLocalIdentities()[authId] || null;
         var code, username = null, prefs = {};
@@ -740,6 +827,16 @@
             });
           }
         } else {
+          // v1.139.0: never mint a second code for an auth id this
+          // device has EVER stored an identity for. Reaching here
+          // with a seen marker means the profile fetch failed AND
+          // the local entry was lost — minting would manufacture a
+          // new, empty identity and (via the sweep) endanger the
+          // real owner's durable cache. Fail the load instead; the
+          // next open retries with the real identity.
+          if (identityWasStored(authId)) {
+            throw new Error("Vault X could not load your profile just now — check your connection and reopen the app.");
+          }
           code = newCollectorCode();
           saveLocalIdentity(authId, { code: code, username: null });
         }
@@ -747,6 +844,9 @@
         ME = { code: code, username: username, prefs: prefs,
           registered: !!row, authId: authId,
           isOwner: !!ROOT_CODE && code === ROOT_CODE };
+        // v1.139.0: remember that this owner has resolved on this
+        // device (durableSweep protects remembered owners below).
+        ownerEverMark(code, false);
         // v1.134.0: a different owner resolving on this device sweeps
         // the previous owner's durable loader cache (owner change).
         durableSweep(code);
@@ -812,6 +912,8 @@
       localStorage.removeItem(durableKey(owner, "prices"));
       localStorage.removeItem(durableKey(owner, "items") + ":shrink");
       localStorage.removeItem(durableKey(owner, "prices") + ":shrink");
+      localStorage.removeItem(durableKey(owner, "items") + ":events");
+      localStorage.removeItem(durableKey(owner, "prices") + ":events");
     } catch (e) {}
   }
   function durableSweep(keepOwner) {
@@ -822,8 +924,110 @@
         if (k && k.indexOf(DURABLE_PREFIX) === 0
           && k.indexOf(DURABLE_PREFIX + keepOwner + ":") !== 0) drop.push(k);
       }
+      drop.forEach(function (k) {
+        // v1.139.0: an owner that has EVER resolved on this device
+        // with a non-empty collection keeps its durable entries at
+        // identity-resolution time — an identity hiccup resolving a
+        // different code here must not be able to delete the real
+        // owner's cache (the Nov 30 diagnosis, candidate 2). The
+        // entries stay keyed to that owner and are never READ by
+        // another owner's session, so isolation is unchanged. The
+        // protection lapses only under the diagnosis's own rule:
+        // once a DIFFERENT owner completes a successful non-empty
+        // items load on this device (durableSweepLoaded below) —
+        // something a hiccup, whose walks are empty by
+        // construction, can never do — or on the protected owner's
+        // own explicit sign-out (durableClearOwner).
+        var m = /^vx_dcache_v1:([^:]+):/.exec(k);
+        if (m && ownerEverNonEmpty(m[1])) return;
+        localStorage.removeItem(k);
+      });
+    } catch (e) {}
+  }
+  // v1.139.0: post-load sweep. Called when `owner` completes a
+  // successful NON-EMPTY items load (an adoption in loadDurable, a
+  // first load, or an on-device write): every OTHER owner's durable
+  // entries are removed, protected or not. This is the 1.134.0
+  // owner-change hygiene, deferred to the moment the diagnosis
+  // allows it — a genuine second user with a real collection
+  // supersedes the previous owner's cache; an identity hiccup
+  // (empty walks only) never reaches this call.
+  function durableSweepLoaded(owner) {
+    try {
+      var drop = [];
+      for (var i = 0; i < localStorage.length; i++) {
+        var k = localStorage.key(i);
+        if (k && k.indexOf(DURABLE_PREFIX) === 0
+          && k.indexOf(DURABLE_PREFIX + owner + ":") !== 0) drop.push(k);
+      }
       drop.forEach(function (k) { localStorage.removeItem(k); });
     } catch (e) {}
+  }
+  // ---- v1.139.0: remembered owners + load-outcome events -----------------
+  // OWNERS registry: which collector codes have ever resolved on
+  // this device, and whether any of them ever held a non-empty
+  // collection here. Written on identity resolution (resolved) and
+  // whenever a non-empty items set is adopted / written (nonEmpty).
+  var OWNERS_KEY = "vx_dcache_owners_v1";
+  function ownersEverGet() {
+    try {
+      var v = JSON.parse(localStorage.getItem(OWNERS_KEY) || "{}");
+      return v && typeof v === "object" ? v : {};
+    } catch (e) { return {}; }
+  }
+  function ownerEverMark(code, nonEmpty) {
+    if (!code) return;
+    try {
+      var all = ownersEverGet();
+      var ent = all[code] || {};
+      if (!ent.first) ent.first = Date.now();
+      if (nonEmpty) ent.nonEmpty = 1;
+      all[code] = ent;
+      localStorage.setItem(OWNERS_KEY, JSON.stringify(all));
+    } catch (e) { /* best-effort, like all durable state */ }
+  }
+  function ownerEverNonEmpty(code) {
+    var ent = ownersEverGet()[code];
+    return !!(ent && ent.nonEmpty);
+  }
+  function ownerEverResolved(code) { return !!ownersEverGet()[code]; }
+  // EVENTS ring: the last 20 load outcomes per owner+loader, in the
+  // durable store (vx_dcache_v1:<owner>:<name>:events), each
+  // { t, mode, outcome, rows?, durable?, kind?, sig? }. Written on
+  // every adoption, candidate, rejection and error in loadDurable,
+  // so the next empty-collection report can be diagnosed from data.
+  function durableEventsKey(owner, name) { return durableKey(owner, name) + ":events"; }
+  function durableEventsGet(owner, name) {
+    try {
+      var raw = localStorage.getItem(durableEventsKey(owner, name));
+      var arr = raw ? JSON.parse(raw) : [];
+      return Array.isArray(arr) ? arr : [];
+    } catch (e) { return []; }
+  }
+  function durableEvent(owner, name, ev) {
+    if (!owner) return;
+    try {
+      var arr = durableEventsGet(owner, name);
+      ev.t = Date.now();
+      arr.push(ev);
+      if (arr.length > 20) arr = arr.slice(arr.length - 20);
+      localStorage.setItem(durableEventsKey(owner, name), JSON.stringify(arr));
+    } catch (e) { /* best-effort */ }
+  }
+  // Row-kind tallies, for the whole-kind disappearance check.
+  function kindCounts(rows) {
+    var m = {};
+    (rows || []).forEach(function (r) { m[r.kind] = (m[r.kind] || 0) + 1; });
+    return m;
+  }
+  // The kind that `fresh` dropped to zero while `base` has it, or
+  // null. Whole-kind loss in a single walk is a load-failure
+  // signature (a truncated or wrongly-filtered read), never a
+  // removal pattern — real removals are partial and per-item.
+  function dropsWholeKind(fresh, base) {
+    var f = kindCounts(fresh), b = kindCounts(base);
+    for (var k in b) { if (b[k] > 0 && !f[k]) return k; }
+    return null;
   }
   // v1.137.0: shrink candidates for the items guard in loadDurable.
   // A smaller refresh is believed only when a LATER refresh returns
@@ -862,6 +1066,10 @@
     var owner = OWNER;
     var stale = owner ? durableGet(owner, name) : null;
     if (stale) {
+      // v1.139.0: serving a non-empty durable items set is itself
+      // proof this owner has held a non-empty collection on this
+      // device — remember it (protects the durable in the sweep).
+      if (name === "items" && stale.length) ownerEverMark(owner, true);
       cache[name] = Promise.resolve(stale);
       if (!durableRefreshing[name]) {
         durableRefreshing[name] = true;
@@ -872,6 +1080,10 @@
         // the stale path's refresh promise is never cached.)
         var adopt = function (rows) {
           durableSet(owner, name, rows);
+          if (name === "items" && rows.length) {
+            ownerEverMark(owner, true);
+            durableSweepLoaded(owner); // a real load supersedes other owners' caches
+          }
           cache[name] = Promise.resolve(rows);
           resultCache = {}; // next handler call recomputes from fresh rows
         };
@@ -886,7 +1098,43 @@
           // wall, for a load that is short in a way its own count
           // cannot reveal.) Price VALUES still update normally —
           // fresh rows win per item_key.
-          if (name === "prices") { adopt(unionPriceRows(stale, rows)); return; }
+          if (name === "prices") {
+            var merged = unionPriceRows(stale, rows);
+            durableEvent(owner, name, { mode: "refresh", outcome: "adopt", rows: merged.length });
+            adopt(merged);
+            return;
+          }
+          // v1.139.0 GUARD 1 — EMPTY IS NEVER ADOPTABLE. 1.137.0's
+          // two-agreeing-walks rule (below) has one fatal shape: an
+          // empty result trivially agrees with itself, so two
+          // count-consistent empty walks "confirmed" each other and
+          // the guard adopted and persisted the empty set (Nov 30,
+          // 2026: total down exactly the Lego value, every set's
+          // progression at zero, server data intact). An empty
+          // refresh against a non-empty durable set is a FAILED
+          // LOAD: the durable rows keep serving, no shrink
+          // candidate is recorded, nothing is persisted — and any
+          // candidate left over from an earlier partial shrink is
+          // cleared, since it was measured against a walk sequence
+          // that has now proven unreliable.
+          if (!rows.length && stale.length) {
+            durableShrinkClear(owner, name);
+            durableEvent(owner, name, { mode: "refresh", outcome: "reject-empty", rows: 0, durable: stale.length });
+            return;
+          }
+          // v1.139.0 GUARD 2 — WHOLE-KIND DISAPPEARANCE IS A LOAD
+          // FAILURE, never a removal. A smaller refresh that drops
+          // a whole kind (card/game/comic/sealed) to zero while the
+          // durable set has that kind is rejected outright: real
+          // removals are partial and per-item, and a walk that lost
+          // an entire kind is a truncated or wrongly-filtered read
+          // (e.g. the walk ran under the wrong owner filter).
+          var lostKind = dropsWholeKind(rows, stale);
+          if (lostKind && rows.length < stale.length) {
+            durableShrinkClear(owner, name);
+            durableEvent(owner, name, { mode: "refresh", outcome: "reject-kind-loss", kind: lostKind, rows: rows.length, durable: stale.length });
+            return;
+          }
           // v1.137.0 ITEMS GUARD — the two-agreeing-walks rule.
           // 1.136.0 left the items loader unguarded: a refresh that
           // came back count-consistently SMALLER (its own count
@@ -914,33 +1162,80 @@
           // baseline it writes is the new truth).
           if (rows.length >= stale.length) {
             durableShrinkClear(owner, name);
+            durableEvent(owner, name, { mode: "refresh", outcome: "adopt", rows: rows.length });
             adopt(rows);
             return;
           }
           var sig = rowsSignature(rows);
           if (durableShrinkGet(owner, name) === sig) {
             durableShrinkClear(owner, name);
+            durableEvent(owner, name, { mode: "refresh", outcome: "adopt-shrink-confirmed", rows: rows.length, sig: sig });
             adopt(rows);
           } else {
             durableShrinkSet(owner, name, sig);
+            durableEvent(owner, name, { mode: "refresh", outcome: "shrink-candidate", rows: rows.length, durable: stale.length, sig: sig });
           }
-        }, function () { /* keep serving the stale rows this session */ })
+        }, function () {
+          durableEvent(owner, name, { mode: "refresh", outcome: "error", durable: stale.length });
+          /* keep serving the stale rows this session */
+        })
           .then(function () { durableRefreshing[name] = false; });
       }
       return cache[name];
     }
+    // ---- First load (no durable rows to serve) --------------------
+    // v1.139.0 GUARD 3: this path used to adopt whatever the first
+    // walk returned — including an empty set, in a single walk, with
+    // no guard at all (the diagnosis's E2). It is now guarded the
+    // same way WHENEVER this owner has prior traces on the device
+    // (a shrink candidate, a load-event history, or a remembered
+    // non-empty collection): an empty first load retries once after
+    // a delay, and if it is still empty the empty set is served for
+    // this session only and NEVER persisted — the next open tries
+    // the network again instead of cementing the wipe. With NO
+    // traces (a true fresh install, or a genuinely new collector)
+    // an empty first load is legitimate and behaves as before.
+    var hasTrace = !!(owner && (durableShrinkGet(owner, name)
+      || durableEventsGet(owner, name).length
+      || (name === "items" && ownerEverNonEmpty(owner))));
+    var persistFirst = function (rows, viaRetry) {
+      durableSet(owner, name, rows);
+      if (name === "items" && rows.length) {
+        ownerEverMark(owner, true);
+        durableSweepLoaded(owner); // a real load supersedes other owners' caches
+      }
+      durableEvent(owner, name, { mode: "first", outcome: viaRetry ? "adopt-after-retry" : "adopt", rows: rows.length });
+      return rows;
+    };
+    var firstEmpty = function () {
+      durableEvent(owner, name, { mode: "first", outcome: "empty-retry", rows: 0 });
+      return new Promise(function (res) { setTimeout(res, 400); }).then(function () {
+        return fetchFn().then(function (rows) {
+          if (!rows.length) {
+            durableEvent(owner, name, { mode: "first", outcome: "empty-kept-out", rows: 0 });
+            return rows; // served this session, never persisted
+          }
+          return persistFirst(rows, true);
+        });
+      });
+    };
     // v1.137.0: one automatic retry (short delay) before a first-load
     // failure surfaces, and NEVER cache the rejection — the 1.136.0
     // session-poisoning fix. A transient truncation becomes a
     // retryable error; when the server recovers, the next call loads
     // fresh instead of re-throwing a cached rejection all session.
     var p = fetchFn().then(function (rows) {
-      if (owner) durableSet(owner, name, rows);
+      if (owner && name === "items" && !rows.length && hasTrace) return firstEmpty();
+      if (owner) return persistFirst(rows, false);
       return rows;
     }, function () {
       return new Promise(function (res) { setTimeout(res, 400); }).then(function () {
         return fetchFn().then(function (rows) {
-          if (owner) durableSet(owner, name, rows);
+          if (owner && name === "items" && !rows.length && hasTrace) {
+            durableEvent(owner, name, { mode: "first", outcome: "empty-kept-out", rows: 0 });
+            return rows;
+          }
+          if (owner) return persistFirst(rows, true);
           return rows;
         });
       });
@@ -1269,6 +1564,12 @@
   function refreshAfterItemWrite(rows) {
     var pricesP = cache.prices || null;
     durableSet(OWNER, "items", rows);
+    // v1.139.0: an on-device write of a non-empty set is proof this
+    // owner holds a non-empty collection on this device.
+    if (rows && rows.length) {
+      ownerEverMark(OWNER, true);
+      durableSweepLoaded(OWNER); // a real load supersedes other owners' caches
+    }
     // v1.137.0: the mutated set just written IS the durable baseline
     // — any pending shrink candidate was measured against the old
     // baseline and is meaningless now.
@@ -3222,6 +3523,19 @@
     views: VX_BACK_VIEWS,
     shouldArm: vxBackShouldArm,
     isArmed: function () { return vxBackArmed; }
+  };
+
+  // v1.139.0: exposed for the Node parity harness (no effect in the
+  // WebView) — the load-guard internals the regression suite pins:
+  // the whole-kind check, the remembered-owner registry, and the
+  // load-outcome events ring.
+  globalThis.__VX_LOAD_GUARD__ = {
+    dropsWholeKind: dropsWholeKind,
+    kindCounts: kindCounts,
+    ownerEverNonEmpty: ownerEverNonEmpty,
+    ownerEverResolved: ownerEverResolved,
+    events: durableEventsGet,
+    identityWasStored: identityWasStored
   };
   if (typeof window !== "undefined" && window.history
       && typeof window.history.replaceState === "function"
