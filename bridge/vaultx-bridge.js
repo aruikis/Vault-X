@@ -189,6 +189,49 @@
  *    does. The completeness throw itself stays — a short load must
  *    never silently pass. The regression harness for both failures
  *    (parity-nav-regression.mjs) is now a standing suite.
+ *
+ * v1.138.0 — SIX FIXES FROM ANTHONY'S 1.137.0 ACCEPTANCE (Nov 30, 2026):
+ *    (1) SLAB ART: slabShape() served Anthony's own slab photos
+ *    (bundled slab-<id>.jpg, imageSource "user"). Those photos were
+ *    sent to Jarvis as REFERENCE ONLY — the top strip of each slab,
+ *    never meant as show art. slabShape now serves the bundled comic
+ *    FRONT COVER art (cover-<id>.jpg) with imageSource null, so the
+ *    Library shelf, the slab detail page and the cert lookup all
+ *    show the cover, and his photos appear nowhere in the app.
+ *    (2) SETTINGS VERSION LABEL: the label is the web bundle's own
+ *    APP_VERSION (its embedded build marker, frozen at the 1.133.0
+ *    bundle build), NOT this bridge's version — repacks never touch
+ *    the bundle, so the label read "1.133" on 1.137.0. Fixed in the
+ *    repack pipeline (repack-play-1149.py rewrites the bundle's one
+ *    build-marker string to the shipping version; the changelog
+ *    history keys are untouched) and in client source for the next
+ *    bundle build. This bridge's __VX_CONFIG__ was already correct.
+ *    (3) ADMIN REFRESH: getAdminStats / getAdminStatsSnapshot (and
+ *    the other registry list reads) were served from TWO caches —
+ *    the dispatcher's 5-minute result cache AND load()'s
+ *    forever-cached profiles/allitems promises — so the in-app
+ *    refresh button and pull-down could never show a deletion
+ *    (cheesemonger lingered until Anthony force-closed the app).
+ *    Those actions now bypass the result cache entirely and force
+ *    the registry loaders fresh on every call (FRESH_REGISTRY_ACTIONS).
+ *    (4) SEALED HIDE: the bridge had NO setSectionIntroHidden handler
+ *    at all — the client's Hide tap hit the unknown-action refusal,
+ *    hence "cannot confirm the result. Reload to check." The three
+ *    section-intro flags are device-local display prefs (same
+ *    standing as the Home-tile visibility store): getSectionIntros
+ *    now reads a localStorage store and setSectionIntroHidden
+ *    writes it and returns the live server's { ok: true } shape, so
+ *    Hide confirms in place. (5) BACK FROM SEALED: section switches
+ *    REPLACE the single history entry (the client's three-back
+ *    rule), so Back from a collection sub-screen reached from
+ *    another section had no in-app entry beneath it and exited the
+ *    app. A bridge back trap (below, __VX_BACK_TRAP__) arms on
+ *    entering a collection sub-view: it pushes a copy of the entry
+ *    being left, so one Back lands back on the previous screen,
+ *    whose own popstate handling restores it. (6) Baseball brand
+ *    pills spacing is a client-source edit (sports.tsx) — it cannot
+ *    ride a bridge repack and awaits the next bundle rebuild; see
+ *    BUILD-1149-REPORT.md. New standing suite: parity-1138.mjs.
  */
 (function () {
   "use strict";
@@ -1518,7 +1561,9 @@
   // (assets/cover-<id>-<hash>.jpg and assets/slab-<id>-<hash>.jpg —
   // the same files the Comics section renders as comic.cover /
   // comic.slab), so the bridge serves the REAL art as same-origin
-  // relative URLs. The hashes belong to the current bundle: if the
+  // relative URLs. v1.138.0: only the COVER files are ever served —
+  // the slab photos are reference-only and never displayed (see
+  // slabShape). The hashes belong to the current bundle: if the
   // client bundle is ever rebuilt, regenerate this map from its assets
   // listing — the parity harness checks every file named here exists
   // in the bundle tree. A row that fails the cert check keeps nulls.
@@ -1541,19 +1586,23 @@
     return entry;
   }
   function slabShape(r) {
-    // imageUrl: the slab's own photo. vx_graded_slabs has NO photo
-    // columns — the live server's imported photos live in Muse blob
-    // storage (image_key) and are not mirrored. What the data layer
-    // CAN serve honestly is the bundled slab photo above (Anthony's
-    // own photo of this exact slab, shipped in the app bundle), so
-    // imageSource is "user", matching how the client captions it.
-    // imageBackUrl stays null: no back photos exist in the bundle or
+    // imageUrl: the comic's FRONT COVER art (v1.138.0 — Anthony,
+    // Nov 30, 2026). The bundle also carries his own slab photos
+    // (slab-<id>.jpg), but he sent those strictly as reference for
+    // Jarvis of what he owns — "those aren't show photos" — so they
+    // must NOT be displayed anywhere in the app. Every slab surface
+    // (Library shelf via listAllGradedSlabs, the slab detail page
+    // via getGradedSlab, the cert lookup) shapes through here, so
+    // serving the cover here fixes all of them at once. imageSource
+    // is null: the cover is neither a grading-company scan nor a
+    // user photo, and the client captions only those two honestly.
+    // imageBackUrl stays null: no back art exists in the bundle or
     // in Supabase. onlineLine stays null (not mirrored).
     var art = comicArtFor(r);
     return { id: r.id, company: r.company, cert: r.cert, grade: r.grade,
       paid: r.paid != null ? Number(r.paid) : null, qty: r.qty,
-      imageUrl: art ? "./assets/" + art.slab : null, imageBackUrl: null,
-      imageSource: art ? "user" : null, onlineLine: null,
+      imageUrl: art ? "./assets/" + art.cover : null, imageBackUrl: null,
+      imageSource: null, onlineLine: null,
       createdAt: Date.parse(r.created_at) || 0 };
   }
   function slabCardName(displayName) { return String(displayName || "").split(" — ")[0]; }
@@ -1646,6 +1695,33 @@
   function dropVisCache() {
     Object.keys(resultCache).forEach(function (ck) {
       if (ck.indexOf("getcollectionvisibility|") === 0) delete resultCache[ck];
+    });
+  }
+
+  // ---- Section intro visibility: device-local display prefs (v1.138.0) --
+  // The live profile's sealed/social/home intro flags live only in
+  // the Muse app's database (not mirrored to Supabase) — the same
+  // standing as the Home-tile store above, so this build keeps them
+  // on-device in localStorage. Through 1.137.0 the bridge had NO
+  // setSectionIntroHidden handler at all: the client's Hide tap
+  // (Sealed shelf, Profile, Social) hit the unknown-action refusal
+  // and the client reported "cannot confirm the result. Reload to
+  // check." — Anthony's broken Sealed Hide button. getSectionIntros
+  // served constants (always false), so even a successful write
+  // could never have shown. Now both sides run on this store, and
+  // the write returns the live server's { ok: true } shape so the
+  // client confirms in place, no reload demanded.
+  var INTRO_SECTIONS = ["sealed", "social", "home"];
+  var introStore = null;
+  try { introStore = JSON.parse(localStorage.getItem("vx_section_intros") || "null"); } catch (e) { introStore = null; }
+  if (!introStore || typeof introStore !== "object") introStore = {};
+  function saveIntros() {
+    try { localStorage.setItem("vx_section_intros", JSON.stringify(introStore)); } catch (e) { /* in-memory only */ }
+  }
+  function introHidden(section) { return introStore[section] === true; }
+  function dropIntroCache() {
+    Object.keys(resultCache).forEach(function (ck) {
+      if (ck.indexOf("getsectionintros|") === 0) delete resultCache[ck];
     });
   }
 
@@ -2408,7 +2484,27 @@
     getlibraryorder: function () { return Promise.resolve({ sections: [], entries: [] }); },
     getreorderprefs: function () { return Promise.resolve({ prefs: {} }); },
     getsectionintros: function () {
-      return Promise.resolve({ sealedIntroHidden: false, socialIntroHidden: false, homeIntroHidden: false });
+      // v1.138.0: reads the device-local intro store (see above) —
+      // through 1.137.0 this served constants, so a hidden intro
+      // always came back on the next read.
+      return Promise.resolve({
+        sealedIntroHidden: introHidden("sealed"),
+        socialIntroHidden: introHidden("social"),
+        homeIntroHidden: introHidden("home")
+      });
+    },
+    setsectionintrohidden: function (args) {
+      // v1.138.0: the handler was MISSING entirely — every Hide tap
+      // was refused as an unknown action and the client showed
+      // "cannot confirm the result. Reload to check." Mirrors the
+      // live server's contract ({ section, hidden } -> { ok: true })
+      // against the device-local store.
+      var section = String((args && args.section) || "");
+      if (INTRO_SECTIONS.indexOf(section) < 0) throw new Error("Unknown section.");
+      introStore[section] = !!(args && args.hidden);
+      saveIntros();
+      dropIntroCache();
+      return Promise.resolve({ ok: true });
     },
     // Library display picks: Anthony's saved choices live only in the
     // Muse-side collector profile — probed 2026-11-16, they are NOT in
@@ -2798,6 +2894,38 @@
     return p;
   }
 
+  // v1.138.0: REAL-TIME REGISTRY READS. The Admin roster (and the
+  // other registry list reads) sat behind TWO caches: this
+  // dispatcher's 5-minute result cache AND load()'s forever-cached
+  // profiles / allitems promises — the loaders cache their promise
+  // for the whole session, so even a cache-bypassing handler re-ran
+  // on the same in-memory rows. When cheesemonger was deleted
+  // server-side, Anthony's Admin page kept showing him through the
+  // refresh button AND pull-down; only force-closing the app
+  // cleared it. These actions now bypass the result cache entirely
+  // and force the registry loaders fresh on EVERY call, so a
+  // refresh always reflects the server as it is right now. The
+  // audit surface: every handler whose payload is a registry list
+  // (allProfiles / allItems consumers) is in this set; point
+  // lookups (checkUsername, lookupCollector) keep the normal path —
+  // they are not refreshable lists.
+  var FRESH_REGISTRY_ACTIONS = {
+    getadminstats: 1, getadminstatssnapshot: 1,
+    getregistrymembers: 1, getsharingsettings: 1, getverifiedbadges: 1
+  };
+  function forceFreshRegistry() {
+    // Dropping the cached promises makes the next allProfiles() /
+    // allItems() call fetch from the network. (load() never caches
+    // a rejection since 1.137.0, so a failed fresh fetch cannot
+    // poison the session either.)
+    cache.profiles = null;
+    cache.allitems = null;
+  }
+  globalThis.__VX_FRESH_REGISTRY__ = {
+    actions: FRESH_REGISTRY_ACTIONS,
+    forceFreshRegistry: forceFreshRegistry
+  };
+
   function dispatch(action, args) {
     // The client sends the server's exact camelCase action names
     // (getBinder, getSection, getCollectorId, ...). Handlers are keyed
@@ -2806,6 +2934,15 @@
     var raw = String(action || "");
     var key = raw.toLowerCase();
     if (NOOP[key]) return Promise.resolve({ ok: true });
+    if (FRESH_REGISTRY_ACTIONS[key] && handlers[key]) {
+      // Never served from the result cache, and the registry
+      // loaders are forced fresh first — a refresh tap must show
+      // real-time data (v1.138.0).
+      return ensureIdentity().then(function () {
+        forceFreshRegistry();
+        return handlers[key](args || {});
+      });
+    }
     if ((key === "signout" || key === "adjustpocketcount") && handlers[key]) {
       // Never served from the result cache — signing out must
       // execute every time it is asked for, and a pocket write is
@@ -3043,6 +3180,70 @@
   }
   // Exposed for the Node parity harness (no effect in the WebView).
   globalThis.__VX_HIDE_UPDATE_CONTROL__ = hideUpdateControl;
+
+  // ---- v1.138.0: BACK TRAP for collection sub-screens ----------------
+  // The client's history discipline (Nov 4, 2026 "three-back rule")
+  // makes main-flow navigation REPLACE the single app history entry
+  // — including openSealedSectionFromProfile and its My Collection
+  // siblings, which replace the entry with { mcView: <sub-view> }.
+  // Reached from another section (Anthony: Profile → My Collection
+  // → View All → Sealed), the entry beneath Sealed is therefore not
+  // an app entry at all, and one hardware Back exits the app
+  // instead of returning to the previous screen. This trap arms
+  // when a replace lands on a collection sub-view from a different
+  // view: it first PUSHES a copy of the entry being left, so the
+  // stack becomes [..., previous entry, sub-view entry] and one
+  // Back pops to the previous entry — the client's own central
+  // popstate listener restores that view from its mcView, and any
+  // overlay traps layered on it see their keys intact. It arms at
+  // most once per chain (a popstate, or a replace back to a
+  // non-sub-view, re-arms it), so tab-hopping cannot stack entries
+  // without bound, and overlay windows (which push their own entry
+  // and carry the same mcView through their replaces) never arm it.
+  var VX_BACK_VIEWS = {
+    sealed: 1, binder: 1, comics: 1, lego: 1, funko: 1, pokemon: 1,
+    magic: 1, starwars: 1, sports: 1, tcg: 1, toppsau: 1,
+    "au-disney": 1, "au-starwars": 1, "au-gpk": 1, "au-wwe": 1
+  };
+  function vxBackShouldArm(prevState, nextState, armed) {
+    if (armed) return false;
+    if (!nextState || typeof nextState.mcView !== "string") return false;
+    if (!VX_BACK_VIEWS[nextState.mcView]) return false;
+    if (!prevState || typeof prevState !== "object") return false;
+    if (prevState.mcView === nextState.mcView) return false;
+    // The entry being left must be an app entry: it carries a view
+    // of its own, or an overlay window's lorcana* key (e.g. the
+    // Profile window) — a bare/document entry is not armed on.
+    if (typeof prevState.mcView === "string") return true;
+    return Object.keys(prevState).some(function (k) { return k.indexOf("lorcana") === 0; });
+  }
+  var vxBackArmed = false;
+  globalThis.__VX_BACK_TRAP__ = {
+    views: VX_BACK_VIEWS,
+    shouldArm: vxBackShouldArm,
+    isArmed: function () { return vxBackArmed; }
+  };
+  if (typeof window !== "undefined" && window.history
+      && typeof window.history.replaceState === "function"
+      && typeof window.history.pushState === "function") {
+    try {
+      var vxOrigReplaceState = window.history.replaceState.bind(window.history);
+      var vxOrigPushState = window.history.pushState.bind(window.history);
+      window.history.replaceState = function (state, title, url) {
+        try {
+          if (state && typeof state.mcView === "string" && !VX_BACK_VIEWS[state.mcView]) {
+            vxBackArmed = false; // left the sub-views: chain over
+          }
+          if (vxBackShouldArm(window.history.state, state, vxBackArmed)) {
+            vxOrigPushState(window.history.state, "");
+            vxBackArmed = true;
+          }
+        } catch (e) { /* history unavailable: navigation proceeds untrapped */ }
+        return vxOrigReplaceState(state, title, url);
+      };
+      window.addEventListener("popstate", function () { vxBackArmed = false; });
+    } catch (e) { /* no trap in this environment */ }
+  }
 
   // Exposed for the Node parity harness (no effect in the WebView).
   globalThis.__VX_DISPATCH__ = dispatch;
